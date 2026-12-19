@@ -971,6 +971,13 @@ def find_partitions(dev: BlockDevice, disk_desc: str) -> list[PartitionInfo]:
     for name, off, size in devkit_partitions(dev):
         if dev.read(off, 4) == b"XTAF" and valid(off, size):
             found.append(PartitionInfo(dev.path, disk_desc, name, off, size))
+    if found:
+        # The drive has a devkit partition table, so the retail offsets don't apply.
+        # A drive that was retail before it was XDK-formatted still has old retail
+        # headers at 0x120EB0000 / 0x130EB0000 (inside the devkit PixDump area). The
+        # stale "Content" one looks bigger than the real devkit Content partition, so
+        # it was being picked as "largest" and mounted as an empty/old drive.
+        return found
 
     taken = [(p.offset, p.offset + p.size) for p in found]
     for name, off, size in XBOX360_LAYOUT:

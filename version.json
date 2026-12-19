@@ -1,0 +1,5 @@
+{
+  "version": "1.04",
+  "url": "https://github.com/BmanGames024/bman-360DriveMounter/releases/download/v1.04/360DriveMounter.exe",
+  "notes": "XDK / devkit drives now open the right partition, and the app can update itself"
+}

@@ -19,6 +19,8 @@ from pathlib import Path
 from tkinter import ttk
 
 from fatx import PartitionInfo, human_size, scan_physical_drives, scan_usb_drives
+import updater
+from updater import APP_VERSION
 
 FROZEN = getattr(sys, "frozen", False)
 HERE = Path(sys.executable if FROZEN else __file__).resolve().parent
@@ -359,6 +361,49 @@ class TooLargeDialog(tk.Toplevel):
         self.destroy()
 
 
+class WhatsNewDialog(tk.Toplevel):
+    """Shown once after an update: what changed in each version since the last one that ran."""
+
+    def __init__(self, parent, releases: list):
+        super().__init__(parent)
+        self.withdraw()
+        self.title("What's New")
+        self.configure(bg=DIALOG_BG)
+        self.resizable(False, False)
+        self.transient(parent)
+
+        body = tk.Frame(self, bg=DIALOG_BG)
+        body.pack(fill="both", expand=True, padx=22, pady=(18, 10))
+        tk.Label(body, text=f"What's new in version {APP_VERSION}", fg=FG, bg=DIALOG_BG,
+                 font=("Segoe UI", 13, "bold"), anchor="w").pack(fill="x", pady=(0, 8))
+        lines = sum(1 + len(items) for _, items in releases)
+        text = tk.Text(body, bg=DIALOG_BG, fg=FG, font=FONT, relief="flat", wrap="word",
+                       width=60, height=min(max(lines + len(releases), 4), 16),
+                       highlightthickness=0, borderwidth=0, cursor="arrow")
+        text.tag_configure("version", font=("Segoe UI", 10, "bold"), foreground=LINK,
+                           spacing1=6, spacing3=2)
+        text.tag_configure("item", lmargin1=8, lmargin2=22, spacing3=2)
+        for version, items in releases:
+            text.insert("end", f"Version {version}\n", "version")
+            for item in items:
+                text.insert("end", f"\u2022  {item}\n", "item")
+        text.configure(state="disabled")
+        text.pack(side="left", fill="both", expand=True)
+        if lines > 16:
+            sb = ttk.Scrollbar(body, orient="vertical", command=text.yview)
+            text.configure(yscrollcommand=sb.set)
+            sb.pack(side="right", fill="y")
+
+        row = tk.Frame(self, bg=BG)
+        row.pack(fill="x")
+        b = ttk.Button(row, text="OK", command=self.destroy, style="Accent.TButton")
+        b.pack(side="right", padx=12, pady=12)
+        b.focus_set()
+        self.bind("<Return>", lambda e: self.destroy())
+        self.bind("<Escape>", lambda e: self.destroy())
+        show_modal(self, parent)
+
+
 class Mount:
     def __init__(self, part: PartitionInfo, letter: str, proc: subprocess.Popen, readonly: bool):
         self.part = part
@@ -376,7 +421,7 @@ class App(tk.Tk):
     def __init__(self):
         super().__init__()
         self.withdraw()
-        self.title("Xbox 360 Drive Mounter")
+        self.title(f"Xbox 360 Drive Mounter {APP_VERSION}")
         self.geometry("840x480")
         self.minsize(720, 400)
         apply_dark_theme(self)
@@ -389,6 +434,11 @@ class App(tk.Tk):
         self.events: queue.Queue = queue.Queue()
         self.warned_rw = False
         self.setting_up = False
+        self._pending_update = None
+        self._update_checking = False
+        self._update_installing = False
+        self._update_ready = False          # new version is in place, waiting to restart
+        self._whats_new = []
 
         self._build()
         self.protocol("WM_DELETE_WINDOW", self.on_close)
@@ -396,6 +446,21 @@ class App(tk.Tk):
         self.after(150, self.pump_events)
         self.after(50, self.ensure_winfsp)
         self.after(100, self.refresh)
+        try:
+            # Read before anything this run saves settings (a fresh install has none yet).
+            whats_new_pending = updater.whats_new_check()
+            if whats_new_pending is None:
+                updater.mark_whats_new_seen()
+            else:
+                # The notes come from GitHub: fetch them in the background so a slow
+                # connection never holds up the window opening.
+                threading.Thread(target=self._load_whats_new, args=(whats_new_pending,),
+                                 daemon=True).start()
+        except Exception as exc:
+            updater.log_event(f"What's New check failed: {exc}")
+        self.after(1500, lambda: self._start_update_check(manual=False))
+        threading.Thread(target=updater.cleanup_update_leftovers, daemon=True,
+                         name="update-cleanup").start()
 
     def _reveal(self):
         self.deiconify()
@@ -414,7 +479,18 @@ class App(tk.Tk):
             self._banner(top, "Administrator rights are needed to read physical disks.",
                          "Restart as admin", relaunch_as_admin)
 
-        ttk.Label(top, text="Xbox 360 drives", style="Title.TLabel").pack(anchor="w")
+        self.title_lbl = ttk.Label(top, text="Xbox 360 drives", style="Title.TLabel")
+        self.title_lbl.pack(anchor="w")
+
+        # Update banner: hidden until an update is found.
+        self.update_banner = tk.Frame(top, bg=BANNER_BG, highlightbackground=BANNER_BORDER,
+                                      highlightthickness=1)
+        self.update_text = tk.StringVar()
+        tk.Label(self.update_banner, textvariable=self.update_text, bg=BANNER_BG, fg=BANNER_FG,
+                 font=FONT, anchor="w", justify="left", wraplength=600).pack(
+            side="left", fill="x", expand=True, padx=10, pady=7)
+        self.install_update_btn = ttk.Button(self.update_banner, text="Download & Install",
+                                             command=self.install_update_action)
 
         mid = ttk.Frame(self, padding=12)
         mid.pack(fill="both", expand=True)
@@ -450,6 +526,9 @@ class App(tk.Tk):
         ttk.Checkbutton(opts, text="Read-only", variable=self.ro_var).pack(side="left")
 
         ttk.Button(actions, text="Refresh", command=self.refresh).pack(side="left")
+        self.check_update_btn = ttk.Button(actions, text="Check for updates",
+                                           command=self.check_update_action)
+        self.check_update_btn.pack(side="left", padx=6)
         self.btn_unmount = ttk.Button(actions, text="Unmount", command=self.unmount_selected)
         self.btn_unmount.pack(side="right")
         self.btn_open = ttk.Button(actions, text="Open", command=self.open_selected)
@@ -622,6 +701,11 @@ class App(tk.Tk):
         letter = self.letter_var.get().rstrip(":")
         if not part or not letter:
             return
+        if self._update_ready:
+            notify(self, "Update waiting",
+                   "An update has been installed. Unmount your drives (or close the app) so it "
+                   "can restart into the new version, then mount again.", "info")
+            return
         if not winfsp_installed():
             notify(self, "WinFsp required", "Install WinFsp from https://winfsp.dev first.")
             return
@@ -714,7 +798,9 @@ class App(tk.Tk):
             while True:
                 ev = self.events.get_nowait()
                 kind = ev[0]
-                if kind == "scanned":
+                if kind == "ui":
+                    ev[1]()
+                elif kind == "scanned":
                     _, parts, denied = ev
                     disks: dict[str, list[PartitionInfo]] = {}
                     for p in parts:
@@ -781,6 +867,205 @@ class App(tk.Tk):
         except queue.Empty:
             pass
         self.after(150, self.pump_events)
+
+    # ----- updates (same flow as Bman Downloader) ------------------------------
+
+    def post_ui(self, fn):
+        """Run fn on the UI thread (from a worker thread)."""
+        self.events.put(("ui", fn))
+
+    def _load_whats_new(self, pending: dict) -> None:
+        try:
+            releases = updater.whats_new_build(pending)
+        except Exception as exc:
+            updater.log_event(f"What's New check failed: {exc}")
+            return
+
+        def ready():
+            self._whats_new = releases
+            self.after(1000, self._show_whats_new)
+        self.post_ui(ready)
+
+    def _show_whats_new(self):
+        """The once-per-update What's New popup."""
+        if not self._whats_new or self._update_installing:
+            return                  # an update is restarting the app: show it on the next start
+        releases, self._whats_new = self._whats_new, []
+        try:
+            WhatsNewDialog(self, releases)
+            updater.log_event(f"Showed What's New for {APP_VERSION}.")
+        except Exception as exc:
+            updater.log_event(f"Could not show What's New: {exc}")
+        try:
+            updater.mark_whats_new_seen()
+        except Exception as exc:
+            updater.log_event(f"Could not save that What's New was shown: {exc}")
+
+    def _set_update_banner(self, text: str | None, button: str | None = None, command=None):
+        """Show the banner with text (None hides it), and optionally its button."""
+        if text is None:
+            self.update_banner.pack_forget()
+            return
+        self.update_text.set("\u2b06  " + text)
+        if button:
+            self.install_update_btn.configure(text=button, command=command or self.install_update_action)
+            self.install_update_btn.pack(side="right", padx=6, pady=5)
+        else:
+            self.install_update_btn.pack_forget()
+        if not self.update_banner.winfo_ismapped():
+            self.update_banner.pack(fill="x", pady=(0, 10), before=self.title_lbl)
+
+    def _start_update_check(self, manual: bool = False):
+        if self._update_checking or self._update_installing or self._update_ready:
+            return
+        self._update_checking = True
+        self.check_update_btn.state(["disabled"])
+        if manual:
+            self.status.set("Checking for updates…")
+
+        def work():
+            manifest = updater.check_for_update()
+            self.post_ui(lambda m=manifest: self._on_update_checked(m, manual))
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def _on_update_checked(self, manifest: dict | None, manual: bool):
+        self._update_checking = False
+        self._pending_update = manifest
+        self.check_update_btn.state(["!disabled"])
+
+        if not manifest:
+            self._set_update_banner(None)
+            if manual:
+                self.status.set(f"You are on the latest version ({APP_VERSION}).")
+            return
+
+        notes = str(manifest.get("notes", "")).strip()
+        text = f"Version {manifest.get('version')} is available (you have {APP_VERSION})."
+        if notes:
+            text += f"\n{notes}"
+        source_ok, source_why = (True, "") if updater.IS_FROZEN else updater.can_update_from_source()
+        if not updater.IS_FROZEN:
+            text += ("\nRunning from the .py files - press Download & Install to update them."
+                     if source_ok else f"\nRunning from the .py files - {source_why}")
+        if manual:
+            self.status.set(f"Version {manifest.get('version')} is available.")
+        if updater.IS_FROZEN:
+            self._set_update_banner(text, "Download & Install")
+            if not manual:
+                # Found at startup: install it straight away, no click needed.
+                self._install_update(auto=True)
+        elif source_ok:
+            # From source the update only installs when the button is pressed.
+            self._set_update_banner(text, "Download & Install")
+        else:
+            self._set_update_banner(text)
+
+    def check_update_action(self):
+        self._start_update_check(manual=True)
+
+    def install_update_action(self):
+        self._install_update(auto=False)
+
+    def _app_busy(self) -> bool:
+        return bool(self.mounts or self.setting_up)
+
+    def _install_update(self, auto: bool):
+        """Downloads and installs the pending update. auto=True is the startup path:
+        downloading and swapping the exe is safe while drives are mounted, only the
+        restart waits until every drive is unmounted."""
+        if not self._pending_update or self._update_installing:
+            return
+        if not auto and self._app_busy():
+            self._set_update_banner(
+                "A drive is mounted (or setup is running) - unmount it before updating.",
+                "Download & Install")
+            return
+
+        self._update_installing = True
+        manifest = self._pending_update
+        version = manifest.get("version", "")
+        self.install_update_btn.state(["disabled"])
+        self.check_update_btn.state(["disabled"])
+        self._set_update_banner(f"Updating to {version}… downloading")
+        updater.log_event(f"Installing update {version} ({'automatic' if auto else 'requested'}).")
+
+        last = [0.0]
+
+        def show(text, force=False):
+            now = time.monotonic()
+            if force or now - last[0] > 0.2:          # don't flood the UI queue
+                last[0] = now
+                self.post_ui(lambda t=text: self._set_update_banner(t))
+
+        def work():
+            def prog(pct, received, total):
+                if total:
+                    show(f"Downloading update {version}… {pct}% "
+                         f"({updater.format_size(received)} of {updater.format_size(total)})")
+                else:
+                    show(f"Downloading update {version}… {updater.format_size(received)}")
+
+            ok = False
+            error = ""
+            try:
+                if not updater.IS_FROZEN:
+                    ok, error = updater.install_source_update(
+                        manifest, progress_callback=prog, status_callback=lambda t: show(t, True))
+                else:
+                    new_exe, error = updater.download_update(manifest, progress_callback=prog)
+                    if new_exe is not None:
+                        show("Installing update…", True)
+                        ok, error = updater.apply_update(new_exe)
+            except Exception as exc:
+                updater.log_event(f"Update failed unexpectedly: {exc}")
+                error = f"The update failed unexpectedly ({exc})."
+            self.post_ui(lambda o=ok, e=error: self._on_update_installed(o, e))
+
+        threading.Thread(target=work, daemon=True, name="app-update").start()
+
+    def _on_update_installed(self, ok: bool, error: str):
+        if not ok:
+            self._update_installing = False
+            self.install_update_btn.state(["!disabled"])
+            self.check_update_btn.state(["!disabled"])
+            self._set_update_banner(error, "Try again")
+            return
+
+        self._update_ready = True
+        try:
+            updater.remember_update_notes(self._pending_update)
+        except Exception as exc:
+            updater.log_event(f"Could not save the update notes: {exc}")
+        if self._app_busy():
+            # The new version is already in place; restart once the drives are unmounted
+            # so nothing in progress is cut off.
+            self._set_update_banner(
+                "Update installed. The app will restart into the new version when every "
+                "drive is unmounted.", "Restart now", self._restart_into_update)
+            self.after(3000, self._restart_when_idle)
+            return
+        self._restart_into_update()
+
+    def _restart_when_idle(self):
+        if self._app_busy():
+            self.after(3000, self._restart_when_idle)
+            return
+        self._restart_into_update()
+
+    def _restart_into_update(self):
+        if self._app_busy():
+            self._set_update_banner(
+                "Update installed. A drive is still mounted - the app will restart when it is "
+                "unmounted, or unmount it to restart now.", "Restart now", self._restart_into_update)
+            return
+        relaunched = updater.relaunch_app() if updater.IS_FROZEN else updater.relaunch_from_source()
+        if relaunched:
+            self._set_update_banner("Update installed - restarting…")
+            self.after(400, self.destroy)
+        else:
+            self._set_update_banner(
+                "Update installed. Close the app and open it again to run the new version.")
 
     def on_close(self):
         if self.mounts:

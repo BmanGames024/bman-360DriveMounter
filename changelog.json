@@ -1,0 +1,8 @@
+{
+  "1.04": [
+    "XDK / devkit drives now mount the real Devkit Content partition instead of an old, empty retail one",
+    "The app now updates itself: the .exe installs new versions automatically, and the .py version updates with one click",
+    "Added a Check for updates button and a What's New popup after each update",
+    "The version number is shown in the title bar"
+  ]
+}
