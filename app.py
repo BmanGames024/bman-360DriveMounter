@@ -22,8 +22,15 @@ from fatx import PartitionInfo, human_size, scan_physical_drives, scan_usb_drive
 import updater
 from updater import APP_VERSION
 
-FROZEN = getattr(sys, "frozen", False)
-HERE = Path(sys.executable if FROZEN else __file__).resolve().parent
+# Packaged exe? PyInstaller sets sys.frozen; Nuitka doesn't, it defines __compiled__.
+IS_NUITKA = "__compiled__" in globals()
+FROZEN = IS_NUITKA or bool(getattr(sys, "frozen", False))
+if IS_NUITKA:
+    # Nuitka onefile: the bundled files (logo, winfsp.msi) are unpacked next to this
+    # module in a temp folder; sys.argv[0] is the real 360DriveMounter.exe.
+    HERE = Path(__file__).resolve().parent
+else:
+    HERE = Path(sys.executable if FROZEN else __file__).resolve().parent
 BUNDLE = Path(getattr(sys, "_MEIPASS", HERE))
 WORKER = HERE / "mount_worker.py"
 IS_WINDOWS = sys.platform == "win32"
@@ -38,7 +45,8 @@ def is_admin() -> bool:
 
 def relaunch_as_admin():
     args = sys.argv[1:] if FROZEN else [str(Path(__file__).resolve())] + sys.argv[1:]
-    ctypes.windll.shell32.ShellExecuteW(None, "runas", sys.executable,
+    target = str(Path(sys.argv[0]).resolve()) if IS_NUITKA else sys.executable
+    ctypes.windll.shell32.ShellExecuteW(None, "runas", target,
                                         subprocess.list2cmdline(args), None, 1)
     sys.exit(0)
 
@@ -103,6 +111,10 @@ def asset(name: str) -> Path | None:
 
 
 def worker_command() -> list[str]:
+    if IS_NUITKA:
+        # Nuitka onefile: sys.executable names a python.exe that doesn't really exist,
+        # so the worker is the real exe again (sys.argv[0]), started with --worker.
+        return [str(Path(sys.argv[0]).resolve()), "--worker"]
     if FROZEN:
         return [sys.executable, "--worker"]
     exe = Path(sys.executable)
